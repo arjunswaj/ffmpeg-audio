@@ -37,7 +37,7 @@ foreign import ccall unsafe "avcodec_find_decoder_by_name"
 foreign import ccall unsafe "avcodec_alloc_context3"
     c_avcodec_alloc_context3 :: Ptr AVCodec -> IO (Ptr AVCodecContext)
 
-foreign import ccall unsafe "avcodec_open2"
+foreign import ccall safe "avcodec_open2"
     c_avcodec_open2 :: Ptr AVCodecContext -> Ptr AVCodec -> Ptr () -> IO CInt
 
 foreign import ccall unsafe "avcodec_free_context"
@@ -112,37 +112,37 @@ foreign import ccall unsafe "avcodec_parameters_from_context"
 foreign import ccall unsafe "avformat_alloc_output_context2"
     c_avformat_alloc_output_context2 :: Ptr (Ptr AVFormatContext) -> Ptr () -> CString -> CString -> IO CInt
 
-foreign import ccall unsafe "avio_open"
+foreign import ccall safe "avio_open"
     c_avio_open :: Ptr (Ptr AVIOContext) -> CString -> CInt -> IO CInt
 
 foreign import ccall unsafe "avformat_new_stream"
     c_avformat_new_stream :: Ptr AVFormatContext -> Ptr AVCodec -> IO (Ptr AVStream)
 
-foreign import ccall unsafe "av_interleaved_write_frame"
+foreign import ccall safe "av_interleaved_write_frame"
     c_av_interleaved_write_frame :: Ptr AVFormatContext -> Ptr AVPacket -> IO CInt
 
-foreign import ccall unsafe "av_write_trailer"
+foreign import ccall safe "av_write_trailer"
     c_av_write_trailer :: Ptr AVFormatContext -> IO CInt
 
-foreign import ccall unsafe "avio_closep"
+foreign import ccall safe "avio_closep"
     c_avio_closep :: Ptr (Ptr AVIOContext) -> IO CInt
 
-foreign import ccall unsafe "avformat_write_header"
+foreign import ccall safe "avformat_write_header"
     c_avformat_write_header :: Ptr AVFormatContext -> Ptr () -> IO CInt
 
 foreign import ccall unsafe "avformat_free_context"
     c_avformat_free_context :: Ptr AVFormatContext -> IO ()
 
-foreign import ccall unsafe "avcodec_send_frame"
+foreign import ccall safe "avcodec_send_frame"
     c_avcodec_send_frame :: Ptr AVCodecContext -> Ptr AVFrame -> IO CInt
 
-foreign import ccall unsafe "avcodec_receive_packet"
+foreign import ccall safe "avcodec_receive_packet"
     c_avcodec_receive_packet :: Ptr AVCodecContext -> Ptr AVPacket -> IO CInt
 
-foreign import ccall unsafe "avcodec_send_packet"
+foreign import ccall safe "avcodec_send_packet"
     c_avcodec_send_packet :: Ptr AVCodecContext -> Ptr AVPacket -> IO CInt
 
-foreign import ccall unsafe "avcodec_receive_frame"
+foreign import ccall safe "avcodec_receive_frame"
     c_avcodec_receive_frame :: Ptr AVCodecContext -> Ptr AVFrame -> IO CInt
 
 foreign import ccall unsafe "av_samples_get_buffer_size"

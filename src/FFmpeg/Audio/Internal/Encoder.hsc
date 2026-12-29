@@ -15,6 +15,7 @@ module FFmpeg.Audio.Internal.Encoder
     , defaultExtensionFor
     , selectSampleFormat
     , fillAudioFrame
+    , fillAudioFrameStrided
     , encodeAllFrames
     , sendFrameAndDrain
     , sendFrameAndDrainWith
@@ -35,8 +36,6 @@ import Data.Vector.Storable qualified as VS
 import Foreign.C.Types (CUChar)
 import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import Foreign.Storable (Storable, peekByteOff, peekElemOff, pokeByteOff, pokeElemOff, sizeOf)
-import System.Directory (removeFile)
-import System.IO (hClose, openTempFile)
 import FFmpeg.Audio.Internal.Codec
     ( codecSupportsSmallLastFrame
     , findEncoderByName
@@ -290,14 +289,9 @@ encodeAudioToFile path cfg = encodeAudioToFileWithMetadata path cfg emptyAudioMe
 encodeAudioToFileWithMetadata :: FilePath -> CodecConfig -> AudioMetadata -> AudioBuffer -> IO ()
 encodeAudioToFileWithMetadata path cfg meta buf
     | codecType cfg == CodecMp3 && meta /= emptyAudioMetadata = do
-        (tmpPath, h) <- openTempFile "/tmp" "ffmpeg-audio-meta.mp3"
-        hClose h
-        finally
-            (do
-                encodeAudioToFileRaw tmpPath cfg emptyAudioMetadata buf
-                rawBytes <- BS.readFile tmpPath
-                BS.writeFile path (embedMp3Id3v2 meta rawBytes))
-            (removeFile tmpPath `catch` (\(_ :: SomeException) -> return ()))
+        encodeAudioToFileRaw path cfg emptyAudioMetadata buf
+        rawBytes <- BS.readFile path
+        BS.writeFile path (embedMp3Id3v2 meta rawBytes)
     | otherwise = encodeAudioToFileRaw path cfg meta buf
 
 encodeAudioToFileRaw :: FilePath -> CodecConfig -> AudioMetadata -> AudioBuffer -> IO ()
@@ -313,8 +307,9 @@ encodeAudioToFileRaw path cfg meta buf = do
     allowShort <- codecSupportsSmallLastFrame codec
     let (sampleFmt, bitsPerRaw) = selectSampleFormat (codecType cfg) (codecBitDepth cfg) samples
         opusOpts = case (codecType cfg, codecOpusMappingFamily cfg, layout) of
-            (CodecOpus, Just fam, _) -> [("mapping_family", fromIntegral fam)]
-            (CodecOpus, Nothing, LayoutAmbisonic _) -> [("mapping_family", 2)]
+            (CodecOpus, Just fam, _) -> [("mapping_family", fromIntegral fam), ("compression_level", 5)]
+            (CodecOpus, Nothing, LayoutAmbisonic _) -> [("mapping_family", 2), ("compression_level", 5)]
+            (CodecOpus, Nothing, _) -> [("compression_level", 5)]
             _ -> []
         muxerName = resolveMuxerName path cfg
         headerOpts =
@@ -488,6 +483,105 @@ fillAudioFrame framePtr samples channels nbSamples validSamples startFrame fmt =
                     pokeElemOff planePtr i zeroVal
                     loop (i + 1)
         loop 0
+
+fillAudioFrameStrided
+    :: Ptr AVFrame
+    -> SampleData
+    -> Int
+    -> [Int]
+    -> Int
+    -> Int
+    -> Int
+    -> AVSampleFormat
+    -> IO ()
+fillAudioFrameStrided framePtr samples srcChannels channelIndices nbSamples validSamples startFrame fmt = do
+    extData <- peekByteOff (castPtr framePtr) frameExtendedDataOffset :: IO (Ptr (Ptr CUChar))
+    let isPlanar = c_av_sample_fmt_is_planar fmt /= 0
+        !baseSampleIdx = startFrame * srcChannels
+    if isPlanar
+        then fillPlanar extData baseSampleIdx
+        else fillPacked extData baseSampleIdx
+  where
+    fillPlanar extData baseIdx
+        | fmt == avSampleFormatS16P = goPlanar extData baseIdx (0 :: Int16) readSampleS16
+        | fmt == avSampleFormatS32P = goPlanar extData baseIdx (0 :: Int32) readSampleS32
+        | fmt == avSampleFormatFLTP = goPlanar extData baseIdx (0.0 :: Float) readSampleFloat
+        | otherwise = throwIO $ FFmpegError (-1) ("Unsupported planar sample format: " ++ show fmt)
+
+    fillPacked extData baseIdx
+        | fmt == avSampleFormatS16 = goPacked extData baseIdx (0 :: Int16) readSampleS16
+        | fmt == avSampleFormatS32 = goPacked extData baseIdx (0 :: Int32) readSampleS32
+        | fmt == avSampleFormatFLT = goPacked extData baseIdx (0.0 :: Float) readSampleFloat
+        | otherwise = throwIO $ FFmpegError (-1) ("Unsupported packed sample format: " ++ show fmt)
+
+    goPlanar :: Storable a => Ptr (Ptr CUChar) -> Int -> a -> (SampleData -> Int -> a) -> IO ()
+    goPlanar extData !baseIdx zeroVal reader =
+        let goCh !_ [] = return ()
+            goCh !dstC (srcC : rest) = do
+                planeRaw <- peekElemOff extData dstC
+                let planePtr = castPtr planeRaw
+                    !chBase = baseIdx + srcC
+                    loop !i !srcOff
+                        | i >= nbSamples = return ()
+                        | i < validSamples = do
+                            pokeElemOff planePtr i (reader samples srcOff)
+                            loop (i + 1) (srcOff + srcChannels)
+                        | otherwise = do
+                            pokeElemOff planePtr i zeroVal
+                            loop (i + 1) srcOff
+                loop 0 chBase
+                goCh (dstC + 1) rest
+        in goCh 0 channelIndices
+
+    goPacked :: Storable a => Ptr (Ptr CUChar) -> Int -> a -> (SampleData -> Int -> a) -> IO ()
+    goPacked extData !baseIdx zeroVal reader = do
+        planeRaw <- peekElemOff extData 0
+        let planePtr = castPtr planeRaw
+        case channelIndices of
+            [c0] ->
+                let loop !i !srcOff
+                        | i >= nbSamples = return ()
+                        | i < validSamples = do
+                            pokeElemOff planePtr i (reader samples srcOff)
+                            loop (i + 1) (srcOff + srcChannels)
+                        | otherwise = do
+                            pokeElemOff planePtr i zeroVal
+                            loop (i + 1) srcOff
+                in loop 0 (baseIdx + c0)
+            [c0, c1] ->
+                let loop !i !srcOff !dstOff
+                        | i >= nbSamples = return ()
+                        | i < validSamples = do
+                            pokeElemOff planePtr dstOff (reader samples (srcOff + c0))
+                            pokeElemOff planePtr (dstOff + 1) (reader samples (srcOff + c1))
+                            loop (i + 1) (srcOff + srcChannels) (dstOff + 2)
+                        | otherwise = do
+                            pokeElemOff planePtr dstOff zeroVal
+                            pokeElemOff planePtr (dstOff + 1) zeroVal
+                            loop (i + 1) srcOff (dstOff + 2)
+                in loop 0 baseIdx 0
+            _ -> do
+                let !idxVec = VS.fromList channelIndices
+                    !dstChannels = VS.length idxVec
+                    loop !i !srcOff !dstOff
+                        | i >= nbSamples = return ()
+                        | i < validSamples = do
+                            let goC !c
+                                    | c >= dstChannels = return ()
+                                    | otherwise = do
+                                        pokeElemOff planePtr (dstOff + c) (reader samples (srcOff + VS.unsafeIndex idxVec c))
+                                        goC (c + 1)
+                            goC 0
+                            loop (i + 1) (srcOff + srcChannels) (dstOff + dstChannels)
+                        | otherwise = do
+                            let goZ !c
+                                    | c >= dstChannels = return ()
+                                    | otherwise = do
+                                        pokeElemOff planePtr (dstOff + c) zeroVal
+                                        goZ (c + 1)
+                            goZ 0
+                            loop (i + 1) srcOff (dstOff + dstChannels)
+                loop 0 baseIdx 0
 
 sendFrameAndDrain :: CodecContextHandle -> FormatContextHandle -> StreamHandle -> AVRational -> FrameHandle -> IO ()
 sendFrameAndDrain ctx fmt sh codecTb fh =

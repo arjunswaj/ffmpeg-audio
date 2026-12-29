@@ -17,12 +17,9 @@ module FFmpeg.Audio.Internal.IamfMux
 
 import Control.Exception (SomeException, bracket_, catch, finally, mask_, throwIO)
 import Control.Monad (forM, forM_, when)
-import Control.Monad.ST (runST)
 import Data.ByteString qualified as BS
 import Data.Int (Int64)
-import Data.Vector.Storable qualified as VS
-import Data.Vector.Storable.Mutable qualified as VSM
-import Foreign.Storable (Storable, pokeByteOff)
+import Foreign.Storable (pokeByteOff)
 import System.Directory (removeFile)
 import System.IO (hClose, openTempFile)
 
@@ -41,7 +38,7 @@ import FFmpeg.Audio.Internal.CodecContext
 import FFmpeg.Audio.Internal.Encoder
     ( AudioCodec(..)
     , codecNameFor
-    , fillAudioFrame
+    , fillAudioFrameStrided
     , flushEncoderStreamWith
     , selectSampleFormat
     , sendFrameAndDrainWith
@@ -114,7 +111,6 @@ import FFmpeg.Audio.Internal.Types
 import FFmpeg.Audio.PCMBuffer
     ( AudioBuffer(..)
     , ChannelLayout(..)
-    , SampleData(..)
     , audioChannels
     , audioFrameCount
     )
@@ -178,11 +174,13 @@ defaultIamfConfig = IamfConfig
     }
 
 data SubstreamSpec = SubstreamSpec
-    { ssElemIndex :: !Int
-    , ssStreamId  :: !Int
-    , ssBuffer    :: !AudioBuffer
-    , ssSampleFmt :: !AVSampleFormat
-    , ssParams    :: !CodecContextParams
+    { ssElemIndex      :: !Int
+    , ssStreamId       :: !Int
+    , ssSourceBuffer   :: !AudioBuffer
+    , ssChannelIndices :: ![Int]
+    , ssSubLayout      :: !ChannelLayout
+    , ssSampleFmt      :: !AVSampleFormat
+    , ssParams         :: !CodecContextParams
     }
 
 data OpenedSubstream = OpenedSubstream
@@ -210,50 +208,11 @@ containerExt IamfMp4 = ".mp4"
 doubleToRational :: Double -> AVRational
 doubleToRational x = AVRational (round (x * 256.0)) 256
 
-extractChannels :: AudioBuffer -> [Int] -> AudioBuffer
-extractChannels buf idxs =
-    let !sr = audioSampleRate buf
-        !srcCh = audioChannels buf
-        !dstCh = length idxs
-        !frames = audioFrameCount buf
-        dstLayout = case dstCh of
-            1 -> LayoutMono
-            2 -> LayoutStereo
-            n -> LayoutDefault n
-        extractVec :: Storable a => VS.Vector a -> VS.Vector a
-        extractVec v = case idxs of
-            [c0] ->
-                VS.generate frames (\f -> VS.unsafeIndex v (f * srcCh + c0))
-            [c0, c1] -> runST $ do
-                mv <- VSM.new (frames * 2)
-                let go !f !srcOff !dstOff
-                        | f >= frames = return ()
-                        | otherwise = do
-                            VSM.unsafeWrite mv dstOff (VS.unsafeIndex v (srcOff + c0))
-                            VSM.unsafeWrite mv (dstOff + 1) (VS.unsafeIndex v (srcOff + c1))
-                            go (f + 1) (srcOff + srcCh) (dstOff + 2)
-                go 0 0 0
-                VS.unsafeFreeze mv
-            _ -> runST $ do
-                let idxVec = VS.fromList idxs
-                mv <- VSM.new (frames * dstCh)
-                let go !f !srcOff !dstOff
-                        | f >= frames = return ()
-                        | otherwise = do
-                            let goC !c
-                                    | c >= dstCh = return ()
-                                    | otherwise = do
-                                        VSM.unsafeWrite mv (dstOff + c) (VS.unsafeIndex v (srcOff + VS.unsafeIndex idxVec c))
-                                        goC (c + 1)
-                            goC 0
-                            go (f + 1) (srcOff + srcCh) (dstOff + dstCh)
-                go 0 0 0
-                VS.unsafeFreeze mv
-        dstSamples = case audioSamples buf of
-            SampleDataS16 v -> SampleDataS16 (extractVec v)
-            SampleDataS32 v -> SampleDataS32 (extractVec v)
-            SampleDataFloat v -> SampleDataFloat (extractVec v)
-    in AudioBuffer sr dstLayout dstSamples
+substreamLayout :: [Int] -> ChannelLayout
+substreamLayout idxs = case length idxs of
+    1 -> LayoutMono
+    2 -> LayoutStereo
+    n -> LayoutDefault n
 
 substreamChannelGroups :: IamfElement -> IO [[Int]]
 substreamChannelGroups el =
@@ -280,7 +239,7 @@ withMany (x : xs) withOne action =
 
 iamfTotalFrames :: [OpenedSubstream] -> Int
 iamfTotalFrames [] = 0
-iamfTotalFrames opened = maximum (map (audioFrameCount . ssBuffer . osSpec) opened)
+iamfTotalFrames opened = maximum (map (audioFrameCount . ssSourceBuffer . osSpec) opened)
 
 withIamfPrepared
     :: FormatContextHandle
@@ -341,17 +300,18 @@ buildSubstreamSpecs
 buildSubstreamSpecs cfg aCodec needsGlobal elements = do
     grouped <- forM (zip [0 ..] elements) $ \(eIdx, el) -> do
         groups <- substreamChannelGroups el
-        return [(eIdx, extractChannels (iamfElementBuffer el) grp) | grp <- groups]
+        return [(eIdx, iamfElementBuffer el, grp) | grp <- groups]
     let flat = concat grouped
         sr = iamfSampleRate cfg
         opusOpts = case iamfCodec cfg of
-            IamfCodecOpus -> [("vbr", 0)]
+            IamfCodecOpus -> [("vbr", 0), ("compression_level", 5)]
             _ -> []
     return
-        [ let (sFmt, bitsPerRaw) = selectSampleFormat aCodec (iamfBitDepth cfg) (audioSamples subBuf)
+        [ let subLayout = substreamLayout grp
+              (sFmt, bitsPerRaw) = selectSampleFormat aCodec (iamfBitDepth cfg) (audioSamples srcBuf)
               ccParams = CodecContextParams
                   { ccSampleRate = sr
-                  , ccChannelLayout = audioLayout subBuf
+                  , ccChannelLayout = subLayout
                   , ccSampleFormat = sFmt
                   , ccBitRate = iamfBitRatePerSubstream cfg
                   , ccBitsPerRawSample = bitsPerRaw
@@ -361,11 +321,13 @@ buildSubstreamSpecs cfg aCodec needsGlobal elements = do
           in SubstreamSpec
               { ssElemIndex = eIdx
               , ssStreamId = sId
-              , ssBuffer = subBuf
+              , ssSourceBuffer = srcBuf
+              , ssChannelIndices = grp
+              , ssSubLayout = subLayout
               , ssSampleFmt = sFmt
               , ssParams = ccParams
               }
-        | (sId, (eIdx, subBuf)) <- zip [1 ..] flat
+        | (sId, (eIdx, srcBuf, grp)) <- zip [1 ..] flat
         ]
 
 setupStreamsAndGroups
@@ -474,7 +436,7 @@ encodeAllSubstreams fmt opened sr frameSize allowShort =
             !numFull = maxFrames `div` frameSize
             !remFrames = maxFrames `mod` frameSize
         when (numFull > 0) $
-            withMany opened (\os -> withFrameWithLayout frameSize sr (audioLayout (ssBuffer (osSpec os))) (ssSampleFmt (osSpec os))) $ \frames -> do
+            withMany opened (\os -> withFrameWithLayout frameSize sr (ssSubLayout (osSpec os)) (ssSampleFmt (osSpec os))) $ \frames -> do
                 let pairs = zip opened frames
                     loop !idx
                         | idx >= numFull = return ()
@@ -488,7 +450,7 @@ encodeAllSubstreams fmt opened sr frameSize allowShort =
             let !allocSamples = if allowShort then remFrames else frameSize
                 !startFrame = numFull * frameSize
             forM_ opened $ \os ->
-                withFrameWithLayout allocSamples sr (audioLayout (ssBuffer (osSpec os))) (ssSampleFmt (osSpec os)) $ \fh ->
+                withFrameWithLayout allocSamples sr (ssSubLayout (osSpec os)) (ssSampleFmt (osSpec os)) $ \fh ->
                     sendSubstreamChunk fmt os fh ph allocSamples startFrame
         forM_ opened $ \os ->
             flushEncoderStreamWith (osCtx os) fmt (osStream os) (osTimeBase os) ph
@@ -502,18 +464,20 @@ sendSubstreamChunk
     -> Int
     -> IO ()
 sendSubstreamChunk fmt os fh ph allocSamples startFrame = do
-    let buf = ssBuffer (osSpec os)
+    let sp = osSpec os
+        buf = ssSourceBuffer sp
         !total = audioFrameCount buf
         !valid = max 0 (min allocSamples (total - startFrame))
     makeFrameWritable fh
-    fillAudioFrame
+    fillAudioFrameStrided
         (getFramePtr fh)
         (audioSamples buf)
         (audioChannels buf)
+        (ssChannelIndices sp)
         allocSamples
         valid
         startFrame
-        (ssSampleFmt (osSpec os))
+        (ssSampleFmt sp)
     pokeByteOff (getFramePtr fh) framePtsOffset (fromIntegral startFrame :: Int64)
     sendFrameAndDrainWith (osCtx os) fmt (osStream os) (osTimeBase os) fh ph
 

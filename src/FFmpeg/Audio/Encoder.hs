@@ -82,15 +82,18 @@ encodeAudioWithMetadata :: FilePath -> CodecConfig -> AudioMetadata -> AudioBuff
 encodeAudioWithMetadata = encodeAudioToFileWithMetadata
 
 encodeAudioWithMetadataBS :: CodecConfig -> AudioMetadata -> AudioBuffer -> IO BS.ByteString
-encodeAudioWithMetadataBS cfg meta buf = do
-    let ext = case codecFormatName cfg of
-            Just f -> '.' : f
-            Nothing -> defaultExtensionFor (codecType cfg)
-    (path, h) <- openTempFile "/tmp" ("ffmpeg-audio" ++ ext)
-    hClose h
-    finally
-        (encodeAudioWithMetadata path cfg meta buf >> BS.readFile path)
-        (removeFile path `catch` (\(_ :: SomeException) -> return ()))
+encodeAudioWithMetadataBS cfg meta buf
+    | codecType cfg == CodecMp3 && meta /= emptyAudioMetadata =
+        embedMp3Id3v2 meta <$> encodeAudioBS cfg buf
+    | otherwise = do
+        let ext = case codecFormatName cfg of
+                Just f -> '.' : f
+                Nothing -> defaultExtensionFor (codecType cfg)
+        (path, h) <- openTempFile "/tmp" ("ffmpeg-audio" ++ ext)
+        hClose h
+        finally
+            (encodeAudioWithMetadata path cfg meta buf >> BS.readFile path)
+            (removeFile path `catch` (\(_ :: SomeException) -> return ()))
 
 encodeFloatMp3 :: FilePath -> PCMBufferFloat -> IO ()
 encodeFloatMp3 path buf = encodeAudio path defaultMp3Config (fromPCMBufferFloat buf)
