@@ -3,12 +3,12 @@
 ## Prerequisites
 
 Everything runs inside the Docker devcontainer (`.devcontainer/Dockerfile` on
-`debian:trixie-slim` with FFmpeg 7.1+, GHC 9.10.3, cabal 3.16.1.0, ormolu, hlint,
+`debian:trixie-slim` with FFmpeg 7.1+, GHC 9.12.5, cabal 3.16.1.0, ormolu, hlint,
 git 2.54.0, and jj v0.46.0). Never install or run GHC, cabal, or Python on the
 macOS host; run all commands through `.devcontainer/exec.sh`.
 
 - **FFmpeg 7.1+** (`libavcodec`, `libavformat`, `libavutil`, `libswresample`, `ffmpeg`/`ffprobe`)
-- **GHC 9.10.3**, **cabal 3.16.1.0**, **hsc2hs** (via ghcup inside the container)
+- **GHC 9.12.5**, **cabal 3.16.1.0**, **hsc2hs** (via ghcup inside the container)
 - **pkg-config** resolves ffmpeg headers/libs automatically
 
 ## Version control

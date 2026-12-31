@@ -47,7 +47,7 @@ RUN ARCH=$(uname -m) \
     && case "$ARCH" in aarch64) GHCUP_ARCH=aarch64 ;; *) GHCUP_ARCH=x86_64 ;; esac \
     && curl -fsSL --retry 5 --retry-all-errors --http1.1 "https://downloads.haskell.org/~ghcup/${GHCUP_ARCH}-linux-ghcup" -o /usr/local/bin/ghcup \
     && chmod +x /usr/local/bin/ghcup \
-    && ghcup install ghc 9.10.3 --set \
+    && ghcup install ghc 9.12.5 --set \
     && ghcup install cabal 3.16.1.0 --set \
     && ghcup gc \
     && rm -rf /root/.ghcup/ghc/*/share/doc /root/.ghcup/cache /root/.ghcup/tmp

@@ -7,7 +7,7 @@ Supports encoding signed 16-bit interleaved PCM audio into MP3 format using FFmp
 ## Prerequisites
 
 - [FFmpeg 8.x](https://ffmpeg.org/) installed via Homebrew, built `--enable-libmp3lame`
-- [GHC 9.10.x](https://www.haskell.org/ghc/), [cabal 3.16+](https://www.haskell.org/cabal/), [hsc2hs](https://hackage.haskell.org/package/hsc2hs) via ghcup
+- [GHC 9.12.x](https://www.haskell.org/ghc/), [cabal 3.16+](https://www.haskell.org/cabal/), [hsc2hs](https://hackage.haskell.org/package/hsc2hs) via ghcup
 - `pkg-config` must be able to resolve `libavcodec`, `libavformat`, `libavutil`
 
 Verify with:
